@@ -1595,7 +1595,8 @@
                 right: 12px;
             }
             #pip-card {
-                width: 124px !important;
+                width: 112px;
+                max-height: 156px;
             }
             .frame-nav-btn.prev { left: 8px; }
             .frame-nav-btn.next { right: 8px; }
@@ -4513,15 +4514,43 @@
         let pipVisible = true;
         let selectedCameraId = '';
 
-        // Temporal stabilization / hysteresis state
+        // Temporal stabilization, smoothing & hysteresis state
+        const MP_WINDOW_MS = IS_MOBILE ? 480 : 340;
+        const MP_MIN_SAMPLES = IS_MOBILE ? 4 : 3;
+        const MP_MAJORITY_RATIO = IS_MOBILE ? 0.72 : 0.68;
+        const MODE_HOLD_MS = IS_MOBILE ? 360 : 240;
+        const MODE_COOLDOWN_MS = IS_MOBILE ? 1200 : 800;
+        const PINCH_ENTER_MS = IS_MOBILE ? 240 : 160;
+        const PINCH_RELEASE_MS = IS_MOBILE ? 340 : 240;
+        const PINCH_COOLDOWN_MS = 750;
+        const HAND_LOST_GRACE_MS = 420;
+
         let pinchActive = false;
         let pinchCursor = -1;
-        let stableVoteKey = '';
-        let stableVoteCount = 0;
+        let pinchCandidateSince = 0;
+        let lastPinchSeenAt = 0;
+        let lastPinchClosedAt = 0;
+
+        let gestureHistory = [];
+        let dominantKey = '';
+        let dominantSince = 0;
+        let confirmedGesture = '';
         let lastModeGestureAt = 0;
+        let lastHandSeenAt = 0;
+
         let handOrbitActive = false;
         let handLastX = null;
         let handLastY = null;
+        let smoothCenterX = null;
+        let smoothCenterY = null;
+        let smoothPalm = null;
+        let smoothGap = null;
+        let twoHandExtremeSince = 0;
+        let twoHandExtremeKind = '';
+
+        let lastMpSendAt = 0;
+        let lastVideoTime = -1;
+        let lastPipAspect = 0;
 
         const HAND_CONNECTIONS = [
             [0,1],[1,2],[2,3],[3,4],
@@ -4595,16 +4624,20 @@
                     });
                     mpHandsInstance.setOptions({
                         maxNumHands: 2,
-                        modelComplexity: IS_MOBILE ? 0 : 1,
-                        minDetectionConfidence: 0.62,
-                        minTrackingConfidence: 0.56
+                        modelComplexity: 1,
+                        minDetectionConfidence: IS_MOBILE ? 0.75 : 0.68,
+                        minTrackingConfidence: IS_MOBILE ? 0.72 : 0.65
                     });
                     mpHandsInstance.onResults(onHandsResults);
                 }
 
-                const videoConstraints = selectedCameraId
-                    ? { deviceId: { exact: selectedCameraId }, width: { ideal: 640 }, height: { ideal: 400 } }
+                const isPortraitScreen = window.innerHeight > window.innerWidth;
+                const defaultFrontVideo = isPortraitScreen
+                    ? { facingMode: 'user', width: { ideal: 480 }, height: { ideal: 640 } }
                     : { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 400 } };
+                const videoConstraints = selectedCameraId
+                    ? { deviceId: { exact: selectedCameraId }, width: { ideal: 640 }, height: { ideal: 480 } }
+                    : defaultFrontVideo;
 
                 mpStream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
                 const video = document.getElementById('video-input');
@@ -4615,6 +4648,9 @@
 
                 gestureRunning = true;
                 pipVisible = true;
+                lastMpSendAt = 0;
+                lastVideoTime = -1;
+                lastPipAspect = 0;
                 updatePipVisibility();
                 btn.classList.add('live');
                 label.textContent = '停止手势';
@@ -4623,8 +4659,12 @@
 
                 const pump = async () => {
                     if (!gestureRunning) return;
-                    if (!mpBusy && video.readyState >= 2) {
+                    const now = performance.now();
+                    const minInterval = IS_MOBILE ? 66 : 38;
+                    if (!mpBusy && video.readyState >= 2 && (now - lastMpSendAt >= minInterval) && video.currentTime !== lastVideoTime) {
                         mpBusy = true;
+                        lastMpSendAt = now;
+                        lastVideoTime = video.currentTime;
                         try {
                             await mpHandsInstance.send({ image: video });
                         } catch { /* skip dropped frame */ }
@@ -4664,9 +4704,26 @@
             hCtx.clearRect(0, 0, hCanvas.width, hCanvas.height);
 
             pinchActive = false;
+            pinchCandidateSince = 0;
+            lastPinchSeenAt = 0;
+            lastPinchClosedAt = 0;
+            gestureHistory = [];
+            dominantKey = '';
+            dominantSince = 0;
+            confirmedGesture = '';
+            lastHandSeenAt = 0;
             handOrbitActive = false;
             handLastX = null;
             handLastY = null;
+            smoothCenterX = null;
+            smoothCenterY = null;
+            smoothPalm = null;
+            smoothGap = null;
+            twoHandExtremeSince = 0;
+            twoHandExtremeKind = '';
+            lastMpSendAt = 0;
+            lastVideoTime = -1;
+            lastPipAspect = 0;
             targetSpread = 1.0;
 
             const btn = document.getElementById('gesture-toggle-btn');
@@ -4682,37 +4739,73 @@
         function updatePipVisibility() {
             const card = document.getElementById('pip-card');
             const toggleBtn = document.getElementById('toggle-pip-btn');
+            const video = document.getElementById('video-input');
             const showCard = gestureRunning && pipVisible;
             card.classList.toggle('visible', showCard);
             document.body.classList.toggle('pip-open', showCard);
             toggleBtn.classList.toggle('visible', gestureRunning);
             toggleBtn.textContent = pipVisible ? '隐藏小窗' : '显示小窗';
-            card.style.width = `${Math.round(236 * (settings.pipSize / 100))}px`;
+
+            const vw = (video && video.videoWidth) || 0;
+            const vh = (video && video.videoHeight) || 0;
+            const rawAspect = (vw && vh) ? (vw / vh) : (window.innerHeight > window.innerWidth ? 0.75 : 1.6);
+            const clampedAspect = THREE.MathUtils.clamp(rawAspect, 0.68, 1.78);
+            card.style.aspectRatio = clampedAspect.toFixed(3);
+            if (window.innerWidth <= 760) {
+                card.style.width = `${clampedAspect < 1 ? 96 : 128}px`;
+            } else {
+                card.style.width = `${Math.round(236 * (settings.pipSize / 100))}px`;
+            }
         }
 
-        function distA(a, b, aspect = 1) {
-            return Math.hypot((a.x - b.x) * aspect, a.y - b.y);
+        function getVideoScale(vw, vh) {
+            const w = vw || 640;
+            const h = vh || 400;
+            const minDim = Math.min(w, h);
+            return { sx: w / minDim, sy: h / minDim, aspect: w / h };
         }
 
-        function analyzeHand(lm, aspect = 1.6) {
-            const palm = Math.max(0.04, distA(lm[0], lm[9], aspect));
-            const isExtended = (tip, pip) => distA(lm[tip], lm[0], aspect) > distA(lm[pip], lm[0], aspect) * 1.12;
-            const index = isExtended(8, 6);
-            const middle = isExtended(12, 10);
-            const ring = isExtended(16, 14);
-            const pinky = isExtended(20, 18);
+        function distIso(a, b, sc) {
+            return Math.hypot((a.x - b.x) * sc.sx, (a.y - b.y) * sc.sy);
+        }
+
+        function analyzeHand(lm, scInput = 1.6) {
+            const sc = typeof scInput === 'number'
+                ? (scInput >= 1 ? { sx: scInput, sy: 1 } : { sx: 1, sy: 1 / scInput })
+                : scInput;
+            const palm = Math.max(0.001, distIso(lm[0], lm[9], sc));
+
+            const isFingerExtended = (mcp, pip, tip) => {
+                const dTip = distIso(lm[tip], lm[0], sc);
+                const dPip = distIso(lm[pip], lm[0], sc);
+                const dMcp = distIso(lm[mcp], lm[0], sc);
+                const v1x = (lm[pip].x - lm[mcp].x) * sc.sx;
+                const v1y = (lm[pip].y - lm[mcp].y) * sc.sy;
+                const v2x = (lm[tip].x - lm[pip].x) * sc.sx;
+                const v2y = (lm[tip].y - lm[pip].y) * sc.sy;
+                const n1 = Math.hypot(v1x, v1y);
+                const n2 = Math.hypot(v2x, v2y);
+                const cosAng = (n1 > 1e-5 && n2 > 1e-5) ? ((v1x * v2x + v1y * v2y) / (n1 * n2)) : 0;
+                return (dTip > dPip * 1.08 && dTip > dMcp * 1.32 && cosAng > 0.35)
+                    || (dTip > dPip * 1.22 && dTip > dMcp * 1.38 && cosAng > 0.10);
+            };
+
+            const index = isFingerExtended(5, 6, 8);
+            const middle = isFingerExtended(9, 10, 12);
+            const ring = isFingerExtended(13, 14, 16);
+            const pinky = isFingerExtended(17, 18, 20);
 
             // Aspect-corrected, rotation- & chirality-invariant thumb analysis along knuckle axis (pinky MCP -> index MCP)
-            const kx = (lm[5].x - lm[17].x) * aspect;
-            const ky = lm[5].y - lm[17].y;
-            const palmWidth = Math.max(0.03, Math.hypot(kx, ky));
-            const thumbProj = (((lm[4].x - lm[17].x) * aspect) * kx + (lm[4].y - lm[17].y) * ky) / (palmWidth * palmWidth);
+            const kx = (lm[5].x - lm[17].x) * sc.sx;
+            const ky = (lm[5].y - lm[17].y) * sc.sy;
+            const palmWidth = Math.max(0.001, Math.hypot(kx, ky));
+            const thumbProj = (((lm[4].x - lm[17].x) * sc.sx) * kx + ((lm[4].y - lm[17].y) * sc.sy) * ky) / (palmWidth * palmWidth);
 
-            const tipToPinky = distA(lm[4], lm[17], aspect);
-            const ipToPinky = distA(lm[3], lm[17], aspect);
-            const tipToIndexMcp = distA(lm[4], lm[5], aspect);
-            const tipToMiddleMcp = distA(lm[4], lm[9], aspect);
-            const tipToRingMcp = distA(lm[4], lm[13], aspect);
+            const tipToPinky = distIso(lm[4], lm[17], sc);
+            const ipToPinky = distIso(lm[3], lm[17], sc);
+            const tipToIndexMcp = distIso(lm[4], lm[5], sc);
+            const tipToMiddleMcp = distIso(lm[4], lm[9], sc);
+            const tipToRingMcp = distIso(lm[4], lm[13], sc);
 
             const thumbOut = (thumbProj > 1.08 && tipToPinky > ipToPinky * 1.01 && tipToIndexMcp > palm * 0.32)
                 || (tipToPinky > palmWidth * 1.22 && tipToIndexMcp > palm * 0.36);
@@ -4722,10 +4815,84 @@
                 || tipToRingMcp < palm * 0.55;
 
             const fourCount = (index ? 1 : 0) + (middle ? 1 : 0) + (ring ? 1 : 0) + (pinky ? 1 : 0);
-            const pinchRatio = distA(lm[4], lm[8], aspect) / palm;
+            const pinchRatio = distIso(lm[4], lm[8], sc) / palm;
             const center = { x: 1.0 - lm[9].x, y: lm[9].y }; // mirrored screen-space coordinates [0..1]
+            const isoCenter = { x: (1.0 - lm[9].x) * sc.sx, y: lm[9].y * sc.sy };
 
-            return { lm, palm, index, middle, ring, pinky, thumbOut, thumbTucked, fourCount, pinchRatio, center };
+            return { lm, palm, index, middle, ring, pinky, thumbOut, thumbTucked, fourCount, pinchRatio, center, isoCenter };
+        }
+
+        function filterAndDedupeHands(landmarksList, handednessList, sc, isMobile) {
+            const minScore = isMobile ? 0.74 : 0.65;
+            const minPalm = isMobile ? 0.085 : 0.065;
+            const candidates = [];
+
+            for (let i = 0; i < landmarksList.length; i++) {
+                const lm = landmarksList[i];
+                const h = handednessList && handednessList[i];
+                const rawLabel = h ? h.label : '';
+                const score = (h && typeof h.score === 'number') ? h.score : 1;
+                if (score < minScore) continue;
+                if (lm[9].x < 0.03 || lm[9].x > 0.97 || lm[9].y < 0.03 || lm[9].y > 0.97) continue;
+
+                const info = analyzeHand(lm, sc);
+                if (info.palm < minPalm) continue;
+
+                info.score = score;
+                info.side = rawLabel === 'Right' ? 'left' : (rawLabel === 'Left' ? 'right' : 'unknown');
+                candidates.push(info);
+            }
+
+            candidates.sort((a, b) => b.score - a.score);
+            const kept = [];
+            for (const c of candidates) {
+                const isDup = kept.some((k) => {
+                    const d = Math.hypot(c.isoCenter.x - k.isoCenter.x, c.isoCenter.y - k.isoCenter.y);
+                    return d < Math.max(0.14, Math.min(c.palm, k.palm) * 0.75);
+                });
+                if (!isDup) kept.push(c);
+            }
+            return kept;
+        }
+
+        function classifyRawGesture(leftHand, rightHand, isMobile) {
+            const cand = leftHand || rightHand;
+            if (cand) {
+                const openOthers = (cand.middle ? 1 : 0) + (cand.ring ? 1 : 0) + (cand.pinky ? 1 : 0);
+                if (openOthers >= 2 && cand.pinchRatio < 0.31) {
+                    return 'pinch';
+                }
+            }
+
+            if (leftHand && rightHand
+                && leftHand.fourCount === 4 && leftHand.thumbOut
+                && rightHand.fourCount === 4 && rightHand.thumbOut
+                && leftHand.palm >= 0.095 && rightHand.palm >= 0.095
+                && (!isMobile || (leftHand.score >= 0.78 && rightHand.score >= 0.78))) {
+                return 'two_hands';
+            }
+
+            const ctrl = rightHand || leftHand;
+            if (!ctrl) return 'neutral';
+
+            if (ctrl.index && ctrl.middle && ctrl.ring && ctrl.pinky && ctrl.thumbOut) {
+                return 'open_5';
+            }
+            if (!ctrl.index && !ctrl.middle && !ctrl.ring && !ctrl.pinky && !ctrl.thumbOut) {
+                return 'fist';
+            }
+            if (!ctrl.thumbOut) {
+                if (ctrl.index && !ctrl.middle && !ctrl.ring && !ctrl.pinky) return 'count_1';
+                if (ctrl.index && ctrl.middle && !ctrl.ring && !ctrl.pinky) return 'count_2';
+                if ((ctrl.index && ctrl.middle && ctrl.ring && !ctrl.pinky)
+                    || (!ctrl.index && ctrl.middle && ctrl.ring && ctrl.pinky && ctrl.pinchRatio > 0.48)) {
+                    return 'count_3';
+                }
+                if (ctrl.index && ctrl.middle && ctrl.ring && ctrl.pinky && ctrl.thumbTucked) {
+                    return 'count_4';
+                }
+            }
+            return 'neutral';
         }
 
         function drawHandSkeleton(landmarksList) {
@@ -4762,181 +4929,249 @@
             });
         }
 
-        function commitStableVote(key, requiredFrames, callback) {
-            if (key === stableVoteKey) {
-                stableVoteCount++;
-            } else {
-                stableVoteKey = key;
-                stableVoteCount = 1;
-            }
-            if (stableVoteCount === requiredFrames) {
-                callback();
-            }
+        function updateGestureUi(badgeText, statusText) {
+            const badge = document.getElementById('pip-badge');
+            if (badge && badge.textContent !== badgeText) badge.textContent = badgeText;
+            if (statusText !== undefined) setGestureStatus(statusText);
+        }
+
+        function resetOrbitSmoothing() {
+            handOrbitActive = false;
+            handLastX = null;
+            handLastY = null;
+            smoothCenterX = null;
+            smoothCenterY = null;
+            smoothPalm = null;
         }
 
         function onHandsResults(results) {
-            const badge = document.getElementById('pip-badge');
+            const now = performance.now();
             const list = results.multiHandLandmarks || [];
-            if (pipVisible) drawHandSkeleton(list);
+            const videoEl = document.getElementById('video-input');
+            const vw = videoEl ? videoEl.videoWidth : 0;
+            const vh = videoEl ? videoEl.videoHeight : 0;
+            const sc = getVideoScale(vw, vh);
 
-            if (!list.length) {
-                handOrbitActive = false;
-                handLastX = null;
-                handLastY = null;
-                stableVoteKey = '';
-                stableVoteCount = 0;
+            if (vw && vh && Math.abs(sc.aspect - lastPipAspect) > 0.05) {
+                lastPipAspect = sc.aspect;
+                updatePipVisibility();
+            }
+
+            const analyzed = filterAndDedupeHands(list, results.multiHandedness, sc, IS_MOBILE);
+            if (pipVisible) drawHandSkeleton(analyzed.map((h) => h.lm));
+
+            if (!analyzed.length) {
+                resetOrbitSmoothing();
+                if (lastHandSeenAt > 0 && (now - lastHandSeenAt) < HAND_LOST_GRACE_MS) {
+                    return;
+                }
+                gestureHistory = [];
+                dominantKey = '';
+                dominantSince = 0;
+                confirmedGesture = '';
+                pinchCandidateSince = 0;
+                smoothGap = null;
+                twoHandExtremeSince = 0;
+                twoHandExtremeKind = '';
                 targetSpread = 1.0;
-                if (pinchActive) {
+                if (pinchActive && (now - lastPinchSeenAt) >= PINCH_RELEASE_MS) {
                     pinchActive = false;
+                    lastPinchClosedAt = now;
                     if (openedByGesture) closePhotoModal();
                 }
-                badge.textContent = '等待手势';
-                setGestureStatus('等待手部入画');
+                updateGestureUi('等待手势', '等待手部入画');
                 return;
             }
 
-            const videoEl = document.getElementById('video-input');
-            const aspect = (videoEl && videoEl.videoWidth && videoEl.videoHeight)
-                ? (videoEl.videoWidth / videoEl.videoHeight)
-                : 1.6;
+            lastHandSeenAt = now;
 
-            const analyzed = list.map((lm, i) => {
-                const info = analyzeHand(lm, aspect);
-                const rawLabel = results.multiHandedness && results.multiHandedness[i]
-                    ? results.multiHandedness[i].label
-                    : '';
-                // On unflipped webcam stream, MediaPipe's label is inverted relative to physical hand
-                info.side = rawLabel === 'Right' ? 'left' : (rawLabel === 'Left' ? 'right' : 'unknown');
-                return info;
-            });
-
-            // When 2 hands are present, left-to-right mirrored screen position is super reliable
+            // Assign left / right hands reliably
             let leftHand = null;
             let rightHand = null;
             if (analyzed.length >= 2) {
-                analyzed.sort((a, b) => a.center.x - b.center.x);
-                leftHand = analyzed[0];
-                rightHand = analyzed[1];
+                const byX = analyzed.slice().sort((a, b) => a.center.x - b.center.x);
+                leftHand = byX[0];
+                rightHand = byX[1];
             } else {
                 const solo = analyzed[0];
                 if (solo.side === 'left') leftHand = solo;
                 else rightHand = solo;
             }
 
-            // 1) OK Pinch photo preview (prefer left hand; also allow solo right hand for single-hand ease)
-            const pinchCandidate = leftHand || rightHand;
-            const pinchOtherOpen = pinchCandidate && (pinchCandidate.middle || pinchCandidate.ring);
-            const enterPinch = pinchCandidate && pinchCandidate.pinchRatio < 0.34 && pinchOtherOpen;
-            const keepPinch = pinchCandidate && pinchCandidate.pinchRatio < 0.49;
+            const rawKey = classifyRawGesture(leftHand, rightHand, IS_MOBILE);
 
-            if (!pinchActive && enterPinch && photoLibrary.length > 0) {
-                pinchActive = true;
-                pinchCursor = (pinchCursor + 1) % photoLibrary.length;
-                openPhotoModal(pinchCursor, true);
-                badge.textContent = '👌 捏合赏照';
-                setGestureStatus(`捏合 · 欣赏第 ${pinchCursor + 1} / ${photoLibrary.length} 张照片`);
-                return;
-            } else if (pinchActive) {
-                if (keepPinch) {
-                    badge.textContent = '👌 赏照中';
-                    setGestureStatus(`捏合保持 · 松开返回`);
-                    return;
-                } else {
-                    pinchActive = false;
-                    if (openedByGesture) closePhotoModal();
+            // Sliding-window majority vote stabilization
+            gestureHistory.push({ t: now, key: rawKey });
+            gestureHistory = gestureHistory.filter((item) => (now - item.t) <= MP_WINDOW_MS);
+
+            const counts = {};
+            let topKey = rawKey;
+            let topCount = 0;
+            for (const item of gestureHistory) {
+                counts[item.key] = (counts[item.key] || 0) + 1;
+                if (counts[item.key] > topCount) {
+                    topCount = counts[item.key];
+                    topKey = item.key;
                 }
             }
 
-            // 2) Both hands spread / together -> expand / collapse particle tree
-            if (leftHand && rightHand && leftHand.fourCount >= 4 && rightHand.fourCount >= 4) {
-                const gap = Math.hypot(leftHand.center.x - rightHand.center.x, leftHand.center.y - rightHand.center.y);
-                const mapped = THREE.MathUtils.clamp(0.68 + (gap - 0.16) * 2.1, 0.65, 1.72);
-                targetSpread = mapped;
-                handOrbitActive = false;
-                if (gap > 0.44 && currentMode === 'tree' && performance.now() - lastModeGestureAt > 900) {
-                    commitStableVote('two_open_cloud', 6, () => {
-                        setMode('cloud');
-                        lastModeGestureAt = performance.now();
-                    });
-                } else if (gap < 0.22 && currentMode === 'cloud' && performance.now() - lastModeGestureAt > 900) {
-                    commitStableVote('two_close_tree', 6, () => {
-                        setMode('tree');
-                        lastModeGestureAt = performance.now();
-                    });
+            const totalSamples = gestureHistory.length;
+            if (totalSamples >= MP_MIN_SAMPLES && (topCount / totalSamples) >= MP_MAJORITY_RATIO) {
+                if (topKey !== dominantKey) {
+                    dominantKey = topKey;
+                    dominantSince = now;
                 }
-                badge.textContent = gap > 0.38 ? '👐 双手展开' : '🙌 双手收拢';
-                setGestureStatus(gap > 0.38 ? '双手拉开 · 星光缓缓绽放' : '双手合拢 · 星光轻柔聚拢');
+            } else if (dominantKey && ((counts[dominantKey] || 0) / Math.max(1, totalSamples)) < 0.45) {
+                dominantKey = '';
+                dominantSince = 0;
+                confirmedGesture = '';
+            }
+
+            // 1) Debounced OK Pinch photo preview
+            const pinchCandidate = leftHand || rightHand;
+            if (pinchActive) {
+                const keepPinch = Boolean(pinchCandidate && pinchCandidate.pinchRatio < 0.46);
+                if (keepPinch) {
+                    lastPinchSeenAt = now;
+                    resetOrbitSmoothing();
+                    updateGestureUi('👌 赏照中', `捏合保持 · 松开返回`);
+                    return;
+                }
+                if ((now - lastPinchSeenAt) >= PINCH_RELEASE_MS) {
+                    pinchActive = false;
+                    lastPinchClosedAt = now;
+                    if (openedByGesture) closePhotoModal();
+                } else {
+                    resetOrbitSmoothing();
+                    return;
+                }
+            } else if (rawKey === 'pinch' && photoLibrary.length > 0 && (now - lastPinchClosedAt) >= PINCH_COOLDOWN_MS) {
+                if (!pinchCandidateSince) pinchCandidateSince = now;
+                if ((now - pinchCandidateSince) >= PINCH_ENTER_MS) {
+                    pinchActive = true;
+                    lastPinchSeenAt = now;
+                    pinchCandidateSince = 0;
+                    resetOrbitSmoothing();
+                    pinchCursor = (pinchCursor + 1) % photoLibrary.length;
+                    openPhotoModal(pinchCursor, true);
+                    updateGestureUi('👌 捏合赏照', `捏合 · 欣赏第 ${pinchCursor + 1} / ${photoLibrary.length} 张照片`);
+                    return;
+                }
+            } else {
+                pinchCandidateSince = 0;
+            }
+
+            // 2) Debounced two-hand spread / together
+            if (dominantKey === 'two_hands' && leftHand && rightHand && (now - dominantSince) >= 200) {
+                resetOrbitSmoothing();
+                const rawGap = Math.hypot(
+                    leftHand.isoCenter.x - rightHand.isoCenter.x,
+                    leftHand.isoCenter.y - rightHand.isoCenter.y
+                );
+                if (smoothGap === null) {
+                    smoothGap = rawGap;
+                } else if (Math.abs(rawGap - smoothGap) <= 0.35) {
+                    smoothGap = smoothGap * 0.78 + rawGap * 0.22;
+                }
+                targetSpread = THREE.MathUtils.clamp(0.72 + (smoothGap - 0.24) * 1.5, 0.70, 1.65);
+
+                if (smoothGap > 0.66 && currentMode === 'tree') {
+                    if (twoHandExtremeKind !== 'cloud') {
+                        twoHandExtremeKind = 'cloud';
+                        twoHandExtremeSince = now;
+                    } else if ((now - twoHandExtremeSince) >= 450 && (now - lastModeGestureAt) >= MODE_COOLDOWN_MS) {
+                        setMode('cloud');
+                        lastModeGestureAt = now;
+                        twoHandExtremeSince = 0;
+                    }
+                } else if (smoothGap < 0.28 && currentMode === 'cloud') {
+                    if (twoHandExtremeKind !== 'tree') {
+                        twoHandExtremeKind = 'tree';
+                        twoHandExtremeSince = now;
+                    } else if ((now - twoHandExtremeSince) >= 450 && (now - lastModeGestureAt) >= MODE_COOLDOWN_MS) {
+                        setMode('tree');
+                        lastModeGestureAt = now;
+                        twoHandExtremeSince = 0;
+                    }
+                } else {
+                    twoHandExtremeKind = '';
+                    twoHandExtremeSince = 0;
+                }
+
+                updateGestureUi(
+                    smoothGap > 0.45 ? '👐 双手展开' : '🙌 双手收拢',
+                    smoothGap > 0.45 ? '双手拉开 · 星光缓缓绽放' : '双手合拢 · 星光轻柔聚拢'
+                );
                 return;
             } else {
+                smoothGap = null;
+                twoHandExtremeKind = '';
+                twoHandExtremeSince = 0;
                 targetSpread = 1.0;
             }
 
-            // 3) Single / primary control hand (prefer right hand for mode switching)
-            const ctrl = rightHand || leftHand;
-            const now = performance.now();
+            // 3) Single-hand stable mode switching & gated orbit/zoom
+            const modeConfig = {
+                open_5:  { mode: 'cloud',  badge: '🖐️ 漫游星云', status: '星云已展开 · 轻移手掌拖动旋转' },
+                fist:    { mode: 'tree',   badge: '✊ 握拳聚拢',   status: '握拳 · 聚拢圣诞树' },
+                count_1: { mode: 'tree',   badge: '☝️ 1指 · 圣诞树',   status: '手势识别：☝️ 1指 · 圣诞树' },
+                count_2: { mode: 'cloud',  badge: '✌️ 2指 · 星光云',   status: '手势识别：✌️ 2指 · 星光云' },
+                count_3: { mode: 'wreath', badge: '🤟 3指 · 圣诞花环', status: '手势识别：🤟 3指 · 圣诞花环' },
+                count_4: { mode: 'heart',  badge: '🖖 4指 · 爱心',     status: '手势识别：🖖 4指 · 爱心' }
+            };
 
-            // Five fingers open -> Scatter into Starlight Cloud & drag orbit
-            if (ctrl.fourCount === 4 && ctrl.thumbOut) {
-                if (currentMode !== 'cloud' && now - lastModeGestureAt > 650) {
-                    commitStableVote('open_cloud', 5, () => {
-                        setMode('cloud');
-                        lastModeGestureAt = performance.now();
-                    });
+            const cfg = modeConfig[dominantKey];
+            if (cfg && (now - dominantSince) >= MODE_HOLD_MS) {
+                confirmedGesture = dominantKey;
+                updateGestureUi(cfg.badge, cfg.status);
+                if (cfg.mode !== currentMode && (now - lastModeGestureAt) >= MODE_COOLDOWN_MS) {
+                    setMode(cfg.mode);
+                    lastModeGestureAt = now;
                 }
+            } else if (!confirmedGesture) {
+                updateGestureUi('手部追踪中', '手部已入画 · 保持手势片刻即可切换');
+            }
+
+            // Gated, EMA-smoothed hand orbit & depth zoom (only after 5-finger cloud is confirmed!)
+            const ctrl = rightHand || leftHand;
+            if (ctrl && confirmedGesture === 'open_5' && rawKey === 'open_5' && currentMode === 'cloud') {
+                if (smoothCenterX === null) {
+                    smoothCenterX = ctrl.center.x;
+                    smoothCenterY = ctrl.center.y;
+                    smoothPalm = ctrl.palm;
+                } else {
+                    smoothCenterX = smoothCenterX * 0.68 + ctrl.center.x * 0.32;
+                    smoothCenterY = smoothCenterY * 0.68 + ctrl.center.y * 0.32;
+                    smoothPalm = smoothPalm * 0.82 + ctrl.palm * 0.18;
+                }
+
                 if (handLastX !== null) {
-                    const dx = ctrl.center.x - handLastX;
-                    const dy = ctrl.center.y - handLastY;
-                    targetRotY += dx * 5.2;
-                    targetRotX = THREE.MathUtils.clamp(targetRotX + dy * 2.6, -0.55, 0.55);
+                    const dx = smoothCenterX - handLastX;
+                    const dy = smoothCenterY - handLastY;
+                    const moveDist = Math.hypot(dx, dy);
+                    if (moveDist > 0.14) {
+                        // Reject sudden jump/swap by re-anchoring instead of snapping camera rotation
+                        handLastX = smoothCenterX;
+                        handLastY = smoothCenterY;
+                    } else if (moveDist > 0.004) {
+                        targetRotY += dx * (IS_MOBILE ? 3.4 : 4.6);
+                        targetRotX = THREE.MathUtils.clamp(targetRotX + dy * (IS_MOBILE ? 1.8 : 2.4), -0.55, 0.55);
+                        handLastX = smoothCenterX;
+                        handLastY = smoothCenterY;
+                    }
+                } else {
+                    handLastX = smoothCenterX;
+                    handLastY = smoothCenterY;
                 }
-                handLastX = ctrl.center.x;
-                handLastY = ctrl.center.y;
                 handOrbitActive = true;
 
-                // Subtle zoom from hand distance to webcam
-                const zFactor = THREE.MathUtils.clamp((ctrl.palm - 0.08) / 0.2, 0, 1);
-                targetCamZ = THREE.MathUtils.lerp(40, 21, zFactor);
-                badge.textContent = '🖐️ 漫游星云';
-                setGestureStatus('星云已展开 · 轻移手掌拖动旋转');
-                return;
+                const zFactor = THREE.MathUtils.clamp((smoothPalm - 0.12) / 0.24, 0, 1);
+                targetCamZ = IS_MOBILE
+                    ? THREE.MathUtils.lerp(56, 32, zFactor)
+                    : THREE.MathUtils.lerp(42, 24, zFactor);
+            } else {
+                resetOrbitSmoothing();
             }
-
-            handOrbitActive = false;
-            handLastX = null;
-            handLastY = null;
-
-            // Fist -> Gather back to Christmas tree
-            if (ctrl.fourCount === 0 && !ctrl.thumbOut) {
-                badge.textContent = '✊ 握拳聚拢';
-                setGestureStatus('握拳 · 聚拢圣诞树');
-                if (currentMode !== 'tree' && now - lastModeGestureAt > 600) {
-                    commitStableVote('fist_tree', 5, () => {
-                        setMode('tree');
-                        lastModeGestureAt = performance.now();
-                    });
-                }
-                return;
-            }
-
-            // Right-hand (or solo hand) finger count with thumb tucked: 1=Tree, 2=Cloud, 3=Wreath, 4=Heart
-            const allowCount = ctrl.fourCount === 4 ? (ctrl.thumbTucked && !ctrl.thumbOut) : !ctrl.thumbOut;
-            if (allowCount && ctrl.fourCount >= 1 && ctrl.fourCount <= 4) {
-                const map = { 1: 'tree', 2: 'cloud', 3: 'wreath', 4: 'heart' };
-                const labels = { 1: '☝️ 1指 · 圣诞树', 2: '✌️ 2指 · 星光云', 3: '🤟 3指 · 圣诞花环', 4: '🖖 4指 · 爱心' };
-                const desired = map[ctrl.fourCount];
-                badge.textContent = labels[ctrl.fourCount];
-                setGestureStatus(`手势识别：${labels[ctrl.fourCount]}`);
-                if (desired !== currentMode && now - lastModeGestureAt > 650) {
-                    commitStableVote(`count_${ctrl.fourCount}`, 6, () => {
-                        setMode(desired);
-                        lastModeGestureAt = performance.now();
-                    });
-                }
-                return;
-            }
-
-            badge.textContent = '手部追踪中';
-            setGestureStatus('手部已入画 · 试试伸指 / 张开 / 捏合');
         }
 
         /* =====================================================================
