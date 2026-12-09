@@ -947,11 +947,16 @@
             box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(0, 0, 0, 0.4);
             pointer-events: auto;
             display: none;
-            transition: width 0.15s ease;
+            transition: width 0.15s ease, border-color 0.2s ease, box-shadow 0.2s ease;
         }
 
         #pip-card.visible {
             display: block;
+        }
+
+        #pip-card.locked {
+            border-color: rgba(248, 232, 190, 0.92);
+            box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65), 0 0 18px rgba(244, 214, 142, 0.34);
         }
 
         #video-input,
@@ -1810,6 +1815,11 @@
                     <span class="toggle-box"><svg viewBox="0 0 12 12"><polyline points="2 6.5 4.8 9.2 10 3" /></svg></span>
                     <span>轻铃音</span>
                 </label>
+                <label class="toggle-chip" title="关闭后手机端单手识别更流畅稳定">
+                    <input type="checkbox" id="chk-dual-hand" />
+                    <span class="toggle-box"><svg viewBox="0 0 12 12"><polyline points="2 6.5 4.8 9.2 10 3" /></svg></span>
+                    <span>双手手势</span>
+                </label>
             </div>
             <div class="drawer-btn-row">
                 <button type="button" id="reset-settings-btn" class="drawer-outline-btn">恢复默认</button>
@@ -2151,7 +2161,8 @@
             crystals: true,
             ornaments: true,
             photoGlow: true,
-            chime: true
+            chime: true,
+            dualHand: !IS_MOBILE
         };
 
         function loadSettings() {
@@ -4515,19 +4526,24 @@
         let selectedCameraId = '';
 
         // Temporal stabilization, smoothing & hysteresis state
-        const MP_WINDOW_MS = IS_MOBILE ? 480 : 340;
-        const MP_MIN_SAMPLES = IS_MOBILE ? 4 : 3;
-        const MP_MAJORITY_RATIO = IS_MOBILE ? 0.72 : 0.68;
-        const MODE_HOLD_MS = IS_MOBILE ? 360 : 240;
-        const MODE_COOLDOWN_MS = IS_MOBILE ? 1200 : 800;
-        const PINCH_ENTER_MS = IS_MOBILE ? 240 : 160;
-        const PINCH_RELEASE_MS = IS_MOBILE ? 340 : 240;
-        const PINCH_COOLDOWN_MS = 750;
-        const HAND_LOST_GRACE_MS = 420;
+        const MP_HISTORY_MAX = 5;
+        const MP_STALE_MS = 1400;
+        const MP_MIN_SAMPLES = 3;
+        const MP_MAJORITY_RATIO = 0.65;
+        const MODE_HOLD_MS = IS_MOBILE ? 180 : 140;
+        const MODE_COOLDOWN_MS = IS_MOBILE ? 950 : 750;
+        const PINCH_ENTER_FRAMES = 2;
+        const PINCH_ENTER_MS = IS_MOBILE ? 140 : 110;
+        const PINCH_RELEASE_FRAMES = 2;
+        const PINCH_RELEASE_MS = 380;
+        const PINCH_COOLDOWN_MS = 700;
+        const HAND_LOST_GRACE_MS = 650;
 
         let pinchActive = false;
         let pinchCursor = -1;
         let pinchCandidateSince = 0;
+        let pinchEnterCount = 0;
+        let pinchMissCount = 0;
         let lastPinchSeenAt = 0;
         let lastPinchClosedAt = 0;
 
@@ -4544,12 +4560,19 @@
         let smoothCenterX = null;
         let smoothCenterY = null;
         let smoothPalm = null;
+        let anchorPalm = null;
+        let anchorCamZ = null;
         let smoothGap = null;
         let twoHandExtremeSince = 0;
         let twoHandExtremeKind = '';
 
+        let mpProcCanvas = null;
+        let mpProcCtx = null;
+        let activeComplexity = 1;
+        let slowFrameStreak = 0;
+        let prevTracks = [];
+
         let lastMpSendAt = 0;
-        let lastVideoTime = -1;
         let lastPipAspect = 0;
 
         const HAND_CONNECTIONS = [
@@ -4623,12 +4646,17 @@
                         locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
                     });
                     mpHandsInstance.setOptions({
-                        maxNumHands: 2,
-                        modelComplexity: 1,
-                        minDetectionConfidence: IS_MOBILE ? 0.75 : 0.68,
-                        minTrackingConfidence: IS_MOBILE ? 0.72 : 0.65
+                        maxNumHands: settings.dualHand ? 2 : 1,
+                        modelComplexity: activeComplexity,
+                        minDetectionConfidence: 0.65,
+                        minTrackingConfidence: 0.58
                     });
                     mpHandsInstance.onResults(onHandsResults);
+                } else {
+                    mpHandsInstance.setOptions({
+                        maxNumHands: settings.dualHand ? 2 : 1,
+                        modelComplexity: activeComplexity
+                    });
                 }
 
                 const isPortraitScreen = window.innerHeight > window.innerWidth;
@@ -4649,7 +4677,7 @@
                 gestureRunning = true;
                 pipVisible = true;
                 lastMpSendAt = 0;
-                lastVideoTime = -1;
+                slowFrameStreak = 0;
                 lastPipAspect = 0;
                 updatePipVisibility();
                 btn.classList.add('live');
@@ -4660,14 +4688,47 @@
                 const pump = async () => {
                     if (!gestureRunning) return;
                     const now = performance.now();
-                    const minInterval = IS_MOBILE ? 66 : 38;
-                    if (!mpBusy && video.readyState >= 2 && (now - lastMpSendAt >= minInterval) && video.currentTime !== lastVideoTime) {
+                    const minInterval = IS_MOBILE ? 55 : 35;
+                    if (!mpBusy && video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 && (now - lastMpSendAt >= minInterval)) {
                         mpBusy = true;
                         lastMpSendAt = now;
-                        lastVideoTime = video.currentTime;
+
+                        const vw = video.videoWidth;
+                        const vh = video.videoHeight;
+                        const maxSide = IS_MOBILE ? 320 : 480;
+                        const scale = Math.min(1, maxSide / Math.max(vw, vh));
+                        const cw = Math.max(64, Math.round((vw * scale) / 2) * 2);
+                        const ch = Math.max(64, Math.round((vh * scale) / 2) * 2);
+
+                        if (!mpProcCanvas) {
+                            mpProcCanvas = document.createElement('canvas');
+                            mpProcCtx = mpProcCanvas.getContext('2d', { willReadFrequently: false });
+                        }
+                        if (mpProcCanvas.width !== cw || mpProcCanvas.height !== ch) {
+                            mpProcCanvas.width = cw;
+                            mpProcCanvas.height = ch;
+                        }
+                        mpProcCtx.drawImage(video, 0, 0, cw, ch);
+
+                        const tSend = performance.now();
                         try {
-                            await mpHandsInstance.send({ image: video });
+                            await mpHandsInstance.send({ image: mpProcCanvas });
                         } catch { /* skip dropped frame */ }
+                        const elapsed = performance.now() - tSend;
+
+                        if (IS_MOBILE && activeComplexity === 1) {
+                            if (elapsed > 180) {
+                                slowFrameStreak++;
+                                if (slowFrameStreak >= 5) {
+                                    activeComplexity = 0;
+                                    slowFrameStreak = 0;
+                                    try { mpHandsInstance.setOptions({ modelComplexity: 0 }); } catch { /* ignore */ }
+                                }
+                            } else {
+                                slowFrameStreak = Math.max(0, slowFrameStreak - 1);
+                            }
+                        }
+
                         mpBusy = false;
                     }
                     mpRafId = requestAnimationFrame(pump);
@@ -4705,6 +4766,8 @@
 
             pinchActive = false;
             pinchCandidateSince = 0;
+            pinchEnterCount = 0;
+            pinchMissCount = 0;
             lastPinchSeenAt = 0;
             lastPinchClosedAt = 0;
             gestureHistory = [];
@@ -4718,13 +4781,19 @@
             smoothCenterX = null;
             smoothCenterY = null;
             smoothPalm = null;
+            anchorPalm = null;
+            anchorCamZ = null;
             smoothGap = null;
             twoHandExtremeSince = 0;
             twoHandExtremeKind = '';
+            prevTracks = [];
+            slowFrameStreak = 0;
             lastMpSendAt = 0;
-            lastVideoTime = -1;
             lastPipAspect = 0;
             targetSpread = 1.0;
+
+            const pipCardEl = document.getElementById('pip-card');
+            if (pipCardEl) pipCardEl.classList.remove('locked');
 
             const btn = document.getElementById('gesture-toggle-btn');
             btn.classList.remove('live');
@@ -4769,81 +4838,200 @@
             return Math.hypot((a.x - b.x) * sc.sx, (a.y - b.y) * sc.sy);
         }
 
-        function analyzeHand(lm, scInput = 1.6) {
+        function dist3(a, b) {
+            return Math.hypot(a.x - b.x, a.y - b.y, (a.z || 0) - (b.z || 0));
+        }
+
+        function isValidLandmarks(lm) {
+            if (!Array.isArray(lm) || lm.length !== 21) return false;
+            for (let i = 0; i < 21; i++) {
+                const p = lm[i];
+                if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+            }
+            return true;
+        }
+
+        function smoothTrackedHands(rawHands, tracks, now) {
+            const used = new Set();
+            const keyIndices = [0, 4, 5, 8, 9, 12, 13, 16, 17, 20];
+            const smoothedHands = [];
+            const nextTracks = [];
+
+            for (const h of rawHands) {
+                let bestIdx = -1;
+                let bestDist = 0.30;
+                for (let ti = 0; ti < tracks.length; ti++) {
+                    if (used.has(ti)) continue;
+                    const tr = tracks[ti];
+                    if ((now - tr.t) > 380) continue;
+                    const d = Math.hypot(h.isoCenter.x - tr.isoCenter.x, h.isoCenter.y - tr.isoCenter.y);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        bestIdx = ti;
+                    }
+                }
+
+                if (bestIdx === -1) {
+                    const lmCopy = h.lm.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
+                    const worldCopy = isValidLandmarks(h.worldLm)
+                        ? h.worldLm.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }))
+                        : null;
+                    smoothedHands.push({ ...h, lm: lmCopy, worldLm: worldCopy });
+                    nextTracks.push({ lm: lmCopy, worldLm: worldCopy, isoCenter: h.isoCenter, t: now });
+                } else {
+                    used.add(bestIdx);
+                    const prev = tracks[bestIdx];
+                    let sumMove = 0;
+                    for (const k of keyIndices) {
+                        sumMove += Math.hypot(h.lm[k].x - prev.lm[k].x, h.lm[k].y - prev.lm[k].y);
+                    }
+                    const avgMove = sumMove / keyIndices.length;
+                    const alpha = THREE.MathUtils.clamp(0.26 + (avgMove - 0.01) * 9.0, 0.26, 0.78);
+
+                    const lmSmooth = h.lm.map((p, j) => ({
+                        x: prev.lm[j].x + (p.x - prev.lm[j].x) * alpha,
+                        y: prev.lm[j].y + (p.y - prev.lm[j].y) * alpha,
+                        z: (prev.lm[j].z || 0) + ((p.z || 0) - (prev.lm[j].z || 0)) * alpha
+                    }));
+
+                    let worldSmooth = null;
+                    const hasWorldCur = isValidLandmarks(h.worldLm) && h.worldLm.every((p) => Number.isFinite(p.z));
+                    const hasWorldPrev = isValidLandmarks(prev.worldLm) && prev.worldLm.every((p) => Number.isFinite(p.z));
+                    if (hasWorldCur && hasWorldPrev) {
+                        worldSmooth = h.worldLm.map((p, j) => ({
+                            x: prev.worldLm[j].x + (p.x - prev.worldLm[j].x) * alpha,
+                            y: prev.worldLm[j].y + (p.y - prev.worldLm[j].y) * alpha,
+                            z: prev.worldLm[j].z + (p.z - prev.worldLm[j].z) * alpha
+                        }));
+                    } else if (hasWorldCur) {
+                        worldSmooth = h.worldLm.map((p) => ({ x: p.x, y: p.y, z: p.z }));
+                    }
+
+                    smoothedHands.push({ ...h, lm: lmSmooth, worldLm: worldSmooth });
+                    nextTracks.push({ lm: lmSmooth, worldLm: worldSmooth, isoCenter: h.isoCenter, t: now });
+                }
+            }
+            return { smoothedHands, nextTracks };
+        }
+
+        function analyzeHand(lm2d, scInput = 1.6, lm3d = null) {
             const sc = typeof scInput === 'number'
                 ? (scInput >= 1 ? { sx: scInput, sy: 1 } : { sx: 1, sy: 1 / scInput })
                 : scInput;
-            const palm = Math.max(0.001, distIso(lm[0], lm[9], sc));
+            const palm2d = Math.max(0.001, distIso(lm2d[0], lm2d[9], sc));
+            const palmWidth2d = Math.hypot((lm2d[5].x - lm2d[17].x) * sc.sx, (lm2d[5].y - lm2d[17].y) * sc.sy);
 
-            const isFingerExtended = (mcp, pip, tip) => {
-                const dTip = distIso(lm[tip], lm[0], sc);
-                const dPip = distIso(lm[pip], lm[0], sc);
-                const dMcp = distIso(lm[mcp], lm[0], sc);
-                const v1x = (lm[pip].x - lm[mcp].x) * sc.sx;
-                const v1y = (lm[pip].y - lm[mcp].y) * sc.sy;
-                const v2x = (lm[tip].x - lm[pip].x) * sc.sx;
-                const v2y = (lm[tip].y - lm[pip].y) * sc.sy;
-                const n1 = Math.hypot(v1x, v1y);
-                const n2 = Math.hypot(v2x, v2y);
-                const cosAng = (n1 > 1e-5 && n2 > 1e-5) ? ((v1x * v2x + v1y * v2y) / (n1 * n2)) : 0;
-                return (dTip > dPip * 1.08 && dTip > dMcp * 1.32 && cosAng > 0.35)
-                    || (dTip > dPip * 1.22 && dTip > dMcp * 1.38 && cosAng > 0.10);
+            const use3D = isValidLandmarks(lm3d)
+                && lm3d.every((p) => Number.isFinite(p.z))
+                && dist3(lm3d[0], lm3d[9]) > 0.02;
+
+            const pts = use3D
+                ? lm3d
+                : lm2d.map((p) => ({ x: p.x * sc.sx, y: p.y * sc.sy, z: 0 }));
+
+            const palmG = Math.max(0.001, dist3(pts[0], pts[9]));
+
+            const isFingerExtended = (mcp, pip, dip, tip) => {
+                const dTip = dist3(pts[tip], pts[0]);
+                const dPip = dist3(pts[pip], pts[0]);
+                const dMcp = dist3(pts[mcp], pts[0]);
+
+                const v1x = pts[pip].x - pts[mcp].x;
+                const v1y = pts[pip].y - pts[mcp].y;
+                const v1z = pts[pip].z - pts[mcp].z;
+                const v2x = pts[dip].x - pts[pip].x;
+                const v2y = pts[dip].y - pts[pip].y;
+                const v2z = pts[dip].z - pts[pip].z;
+                const v3x = pts[tip].x - pts[dip].x;
+                const v3y = pts[tip].y - pts[dip].y;
+                const v3z = pts[tip].z - pts[dip].z;
+
+                const n1 = Math.hypot(v1x, v1y, v1z);
+                const n2 = Math.hypot(v2x, v2y, v2z);
+                const n3 = Math.hypot(v3x, v3y, v3z);
+
+                const cosPip = (n1 > 1e-5 && n2 > 1e-5) ? ((v1x * v2x + v1y * v2y + v1z * v2z) / (n1 * n2)) : 0;
+                const cosDip = (n2 > 1e-5 && n3 > 1e-5) ? ((v2x * v3x + v2y * v3y + v2z * v3z) / (n2 * n3)) : 0;
+
+                return (dTip > dPip * 1.05 && dTip > dMcp * 1.18 && cosPip > 0.28 && (cosDip > 0.05 || dTip > dPip * 1.16))
+                    || (dTip > dPip * 1.20 && dTip > dMcp * 1.26 && cosPip > 0.05);
             };
 
-            const index = isFingerExtended(5, 6, 8);
-            const middle = isFingerExtended(9, 10, 12);
-            const ring = isFingerExtended(13, 14, 16);
-            const pinky = isFingerExtended(17, 18, 20);
+            const index = isFingerExtended(5, 6, 7, 8);
+            const middle = isFingerExtended(9, 10, 11, 12);
+            const ring = isFingerExtended(13, 14, 15, 16);
+            const pinky = isFingerExtended(17, 18, 19, 20);
 
-            // Aspect-corrected, rotation- & chirality-invariant thumb analysis along knuckle axis (pinky MCP -> index MCP)
-            const kx = (lm[5].x - lm[17].x) * sc.sx;
-            const ky = (lm[5].y - lm[17].y) * sc.sy;
-            const palmWidth = Math.max(0.001, Math.hypot(kx, ky));
-            const thumbProj = (((lm[4].x - lm[17].x) * sc.sx) * kx + ((lm[4].y - lm[17].y) * sc.sy) * ky) / (palmWidth * palmWidth);
+            // Rotation- & chirality-invariant thumb analysis along knuckle axis (pinky MCP -> index MCP)
+            const kx = pts[5].x - pts[17].x;
+            const ky = pts[5].y - pts[17].y;
+            const kz = pts[5].z - pts[17].z;
+            const palmW = Math.max(0.001, Math.hypot(kx, ky, kz));
+            const thumbProj = ((pts[4].x - pts[17].x) * kx + (pts[4].y - pts[17].y) * ky + (pts[4].z - pts[17].z) * kz) / (palmW * palmW);
 
-            const tipToPinky = distIso(lm[4], lm[17], sc);
-            const ipToPinky = distIso(lm[3], lm[17], sc);
-            const tipToIndexMcp = distIso(lm[4], lm[5], sc);
-            const tipToMiddleMcp = distIso(lm[4], lm[9], sc);
-            const tipToRingMcp = distIso(lm[4], lm[13], sc);
+            const tipToPinky = dist3(pts[4], pts[17]);
+            const ipToPinky = dist3(pts[3], pts[17]);
+            const tipToIndexMcp = dist3(pts[4], pts[5]);
+            const tipToMiddleMcp = dist3(pts[4], pts[9]);
+            const tipToRingMcp = dist3(pts[4], pts[13]);
 
-            const thumbOut = (thumbProj > 1.08 && tipToPinky > ipToPinky * 1.01 && tipToIndexMcp > palm * 0.32)
-                || (tipToPinky > palmWidth * 1.22 && tipToIndexMcp > palm * 0.36);
-            const thumbTucked = thumbProj < 0.92
+            const thumbOut = (thumbProj > 1.04 && tipToPinky > ipToPinky * 1.01 && tipToIndexMcp > palmG * 0.30)
+                || (tipToPinky > palmW * 1.18 && tipToIndexMcp > palmG * 0.34);
+            const thumbTucked = thumbProj < 0.90
                 || tipToPinky < ipToPinky * 0.97
-                || tipToMiddleMcp < palm * 0.50
-                || tipToRingMcp < palm * 0.55;
+                || tipToMiddleMcp < palmG * 0.50
+                || tipToRingMcp < palmG * 0.56;
 
             const fourCount = (index ? 1 : 0) + (middle ? 1 : 0) + (ring ? 1 : 0) + (pinky ? 1 : 0);
-            const pinchRatio = distIso(lm[4], lm[8], sc) / palm;
-            const center = { x: 1.0 - lm[9].x, y: lm[9].y }; // mirrored screen-space coordinates [0..1]
-            const isoCenter = { x: (1.0 - lm[9].x) * sc.sx, y: lm[9].y * sc.sy };
+            const pinchRatio = dist3(pts[4], pts[8]) / palmG;
+            const center = { x: 1.0 - lm2d[9].x, y: lm2d[9].y }; // mirrored screen-space coordinates [0..1]
+            const isoCenter = { x: (1.0 - lm2d[9].x) * sc.sx, y: lm2d[9].y * sc.sy };
 
-            return { lm, palm, index, middle, ring, pinky, thumbOut, thumbTucked, fourCount, pinchRatio, center, isoCenter };
+            return {
+                lm: lm2d,
+                worldLm: lm3d,
+                use3D,
+                palm: palm2d,
+                palmWidth: palmWidth2d,
+                index,
+                middle,
+                ring,
+                pinky,
+                thumbOut,
+                thumbTucked,
+                fourCount,
+                pinchRatio,
+                center,
+                isoCenter
+            };
         }
 
-        function filterAndDedupeHands(landmarksList, handednessList, sc, isMobile) {
-            const minScore = isMobile ? 0.74 : 0.65;
-            const minPalm = isMobile ? 0.085 : 0.065;
+        function filterAndDedupeHands(landmarksList, handednessList, sc, isMobile, worldLandmarksList = null) {
+            const minPalm = isMobile ? 0.065 : 0.055;
             const candidates = [];
 
             for (let i = 0; i < landmarksList.length; i++) {
                 const lm = landmarksList[i];
+                if (!isValidLandmarks(lm)) continue;
+                if (lm[9].x < 0.02 || lm[9].x > 0.98 || lm[9].y < 0.02 || lm[9].y > 0.98) continue;
+
+                const worldLm = (worldLandmarksList && worldLandmarksList[i]) || null;
+                const info = analyzeHand(lm, sc, worldLm);
+                if (info.palm < minPalm) continue;
+
+                const aspectProportion = info.palmWidth / info.palm;
+                if (aspectProportion < 0.22 || aspectProportion > 1.85) continue;
+
                 const h = handednessList && handednessList[i];
                 const rawLabel = h ? h.label : '';
                 const score = (h && typeof h.score === 'number') ? h.score : 1;
-                if (score < minScore) continue;
-                if (lm[9].x < 0.03 || lm[9].x > 0.97 || lm[9].y < 0.03 || lm[9].y > 0.97) continue;
-
-                const info = analyzeHand(lm, sc);
-                if (info.palm < minPalm) continue;
 
                 info.score = score;
                 info.side = rawLabel === 'Right' ? 'left' : (rawLabel === 'Left' ? 'right' : 'unknown');
                 candidates.push(info);
             }
 
-            candidates.sort((a, b) => b.score - a.score);
+            candidates.sort((a, b) => (b.palm - a.palm) || (b.score - a.score));
             const kept = [];
             for (const c of candidates) {
                 const isDup = kept.some((k) => {
@@ -4859,7 +5047,7 @@
             const cand = leftHand || rightHand;
             if (cand) {
                 const openOthers = (cand.middle ? 1 : 0) + (cand.ring ? 1 : 0) + (cand.pinky ? 1 : 0);
-                if (openOthers >= 2 && cand.pinchRatio < 0.31) {
+                if (openOthers >= 2 && cand.pinchRatio < 0.34) {
                     return 'pinch';
                 }
             }
@@ -4867,8 +5055,7 @@
             if (leftHand && rightHand
                 && leftHand.fourCount === 4 && leftHand.thumbOut
                 && rightHand.fourCount === 4 && rightHand.thumbOut
-                && leftHand.palm >= 0.095 && rightHand.palm >= 0.095
-                && (!isMobile || (leftHand.score >= 0.78 && rightHand.score >= 0.78))) {
+                && leftHand.palm >= 0.085 && rightHand.palm >= 0.085) {
                 return 'two_hands';
             }
 
@@ -4929,9 +5116,11 @@
             });
         }
 
-        function updateGestureUi(badgeText, statusText) {
+        function updateGestureUi(badgeText, statusText, isLocked = false) {
             const badge = document.getElementById('pip-badge');
             if (badge && badge.textContent !== badgeText) badge.textContent = badgeText;
+            const pipCardEl = document.getElementById('pip-card');
+            if (pipCardEl) pipCardEl.classList.toggle('locked', Boolean(isLocked));
             if (statusText !== undefined) setGestureStatus(statusText);
         }
 
@@ -4942,11 +5131,14 @@
             smoothCenterX = null;
             smoothCenterY = null;
             smoothPalm = null;
+            anchorPalm = null;
+            anchorCamZ = null;
         }
 
         function onHandsResults(results) {
             const now = performance.now();
             const list = results.multiHandLandmarks || [];
+            const worldList = results.multiHandWorldLandmarks || null;
             const videoEl = document.getElementById('video-input');
             const vw = videoEl ? videoEl.videoWidth : 0;
             const vh = videoEl ? videoEl.videoHeight : 0;
@@ -4957,10 +5149,10 @@
                 updatePipVisibility();
             }
 
-            const analyzed = filterAndDedupeHands(list, results.multiHandedness, sc, IS_MOBILE);
-            if (pipVisible) drawHandSkeleton(analyzed.map((h) => h.lm));
-
-            if (!analyzed.length) {
+            const rawFiltered = filterAndDedupeHands(list, results.multiHandedness, sc, IS_MOBILE, worldList);
+            if (!rawFiltered.length) {
+                prevTracks = [];
+                if (pipVisible) drawHandSkeleton([]);
                 resetOrbitSmoothing();
                 if (lastHandSeenAt > 0 && (now - lastHandSeenAt) < HAND_LOST_GRACE_MS) {
                     return;
@@ -4970,6 +5162,8 @@
                 dominantSince = 0;
                 confirmedGesture = '';
                 pinchCandidateSince = 0;
+                pinchEnterCount = 0;
+                pinchMissCount = 0;
                 smoothGap = null;
                 twoHandExtremeSince = 0;
                 twoHandExtremeKind = '';
@@ -4979,11 +5173,23 @@
                     lastPinchClosedAt = now;
                     if (openedByGesture) closePhotoModal();
                 }
-                updateGestureUi('等待手势', '等待手部入画');
+                updateGestureUi('等待手势', '等待手部入画', false);
                 return;
             }
 
             lastHandSeenAt = now;
+
+            const { smoothedHands, nextTracks } = smoothTrackedHands(rawFiltered, prevTracks, now);
+            prevTracks = nextTracks;
+
+            const analyzed = smoothedHands.map((h) => {
+                const reanalyzed = analyzeHand(h.lm, sc, h.worldLm);
+                reanalyzed.side = h.side;
+                reanalyzed.score = h.score;
+                return reanalyzed;
+            });
+
+            if (pipVisible) drawHandSkeleton(analyzed.map((h) => h.lm));
 
             // Assign left / right hands reliably
             let leftHand = null;
@@ -5000,9 +5206,11 @@
 
             const rawKey = classifyRawGesture(leftHand, rightHand, IS_MOBILE);
 
-            // Sliding-window majority vote stabilization
+            // Fixed-length ring-buffer majority vote (never starves at low mobile FPS!)
             gestureHistory.push({ t: now, key: rawKey });
-            gestureHistory = gestureHistory.filter((item) => (now - item.t) <= MP_WINDOW_MS);
+            gestureHistory = gestureHistory
+                .filter((item) => (now - item.t) <= MP_STALE_MS)
+                .slice(-MP_HISTORY_MAX);
 
             const counts = {};
             let topKey = rawKey;
@@ -5021,24 +5229,27 @@
                     dominantKey = topKey;
                     dominantSince = now;
                 }
-            } else if (dominantKey && ((counts[dominantKey] || 0) / Math.max(1, totalSamples)) < 0.45) {
+            } else if (dominantKey && ((counts[dominantKey] || 0) / Math.max(1, totalSamples)) < 0.40) {
                 dominantKey = '';
                 dominantSince = 0;
                 confirmedGesture = '';
             }
 
-            // 1) Debounced OK Pinch photo preview
+            // 1) Debounced OK Pinch photo preview (frame count + time window)
             const pinchCandidate = leftHand || rightHand;
             if (pinchActive) {
-                const keepPinch = Boolean(pinchCandidate && pinchCandidate.pinchRatio < 0.46);
+                const keepPinch = Boolean(pinchCandidate && pinchCandidate.pinchRatio < 0.50);
                 if (keepPinch) {
                     lastPinchSeenAt = now;
+                    pinchMissCount = 0;
                     resetOrbitSmoothing();
-                    updateGestureUi('👌 赏照中', `捏合保持 · 松开返回`);
+                    updateGestureUi('👌 赏照中', `捏合保持 · 松开返回`, true);
                     return;
                 }
-                if ((now - lastPinchSeenAt) >= PINCH_RELEASE_MS) {
+                pinchMissCount++;
+                if (pinchMissCount >= PINCH_RELEASE_FRAMES && (now - lastPinchSeenAt) >= PINCH_RELEASE_MS) {
                     pinchActive = false;
+                    pinchMissCount = 0;
                     lastPinchClosedAt = now;
                     if (openedByGesture) closePhotoModal();
                 } else {
@@ -5047,22 +5258,26 @@
                 }
             } else if (rawKey === 'pinch' && photoLibrary.length > 0 && (now - lastPinchClosedAt) >= PINCH_COOLDOWN_MS) {
                 if (!pinchCandidateSince) pinchCandidateSince = now;
-                if ((now - pinchCandidateSince) >= PINCH_ENTER_MS) {
+                pinchEnterCount++;
+                if (pinchEnterCount >= PINCH_ENTER_FRAMES && (now - pinchCandidateSince) >= PINCH_ENTER_MS) {
                     pinchActive = true;
                     lastPinchSeenAt = now;
                     pinchCandidateSince = 0;
+                    pinchEnterCount = 0;
+                    pinchMissCount = 0;
                     resetOrbitSmoothing();
                     pinchCursor = (pinchCursor + 1) % photoLibrary.length;
                     openPhotoModal(pinchCursor, true);
-                    updateGestureUi('👌 捏合赏照', `捏合 · 欣赏第 ${pinchCursor + 1} / ${photoLibrary.length} 张照片`);
+                    updateGestureUi('👌 捏合赏照', `捏合 · 欣赏第 ${pinchCursor + 1} / ${photoLibrary.length} 张照片`, true);
                     return;
                 }
             } else {
                 pinchCandidateSince = 0;
+                pinchEnterCount = 0;
             }
 
             // 2) Debounced two-hand spread / together
-            if (dominantKey === 'two_hands' && leftHand && rightHand && (now - dominantSince) >= 200) {
+            if (dominantKey === 'two_hands' && leftHand && rightHand && (now - dominantSince) >= 150) {
                 resetOrbitSmoothing();
                 const rawGap = Math.hypot(
                     leftHand.isoCenter.x - rightHand.isoCenter.x,
@@ -5079,7 +5294,7 @@
                     if (twoHandExtremeKind !== 'cloud') {
                         twoHandExtremeKind = 'cloud';
                         twoHandExtremeSince = now;
-                    } else if ((now - twoHandExtremeSince) >= 450 && (now - lastModeGestureAt) >= MODE_COOLDOWN_MS) {
+                    } else if ((now - twoHandExtremeSince) >= 380 && (now - lastModeGestureAt) >= MODE_COOLDOWN_MS) {
                         setMode('cloud');
                         lastModeGestureAt = now;
                         twoHandExtremeSince = 0;
@@ -5088,7 +5303,7 @@
                     if (twoHandExtremeKind !== 'tree') {
                         twoHandExtremeKind = 'tree';
                         twoHandExtremeSince = now;
-                    } else if ((now - twoHandExtremeSince) >= 450 && (now - lastModeGestureAt) >= MODE_COOLDOWN_MS) {
+                    } else if ((now - twoHandExtremeSince) >= 380 && (now - lastModeGestureAt) >= MODE_COOLDOWN_MS) {
                         setMode('tree');
                         lastModeGestureAt = now;
                         twoHandExtremeSince = 0;
@@ -5100,7 +5315,8 @@
 
                 updateGestureUi(
                     smoothGap > 0.45 ? '👐 双手展开' : '🙌 双手收拢',
-                    smoothGap > 0.45 ? '双手拉开 · 星光缓缓绽放' : '双手合拢 · 星光轻柔聚拢'
+                    smoothGap > 0.45 ? '双手拉开 · 星光缓缓绽放' : '双手合拢 · 星光轻柔聚拢',
+                    true
                 );
                 return;
             } else {
@@ -5112,33 +5328,42 @@
 
             // 3) Single-hand stable mode switching & gated orbit/zoom
             const modeConfig = {
-                open_5:  { mode: 'cloud',  badge: '🖐️ 漫游星云', status: '星云已展开 · 轻移手掌拖动旋转' },
-                fist:    { mode: 'tree',   badge: '✊ 握拳聚拢',   status: '握拳 · 聚拢圣诞树' },
-                count_1: { mode: 'tree',   badge: '☝️ 1指 · 圣诞树',   status: '手势识别：☝️ 1指 · 圣诞树' },
-                count_2: { mode: 'cloud',  badge: '✌️ 2指 · 星光云',   status: '手势识别：✌️ 2指 · 星光云' },
-                count_3: { mode: 'wreath', badge: '🤟 3指 · 圣诞花环', status: '手势识别：🤟 3指 · 圣诞花环' },
-                count_4: { mode: 'heart',  badge: '🖖 4指 · 爱心',     status: '手势识别：🖖 4指 · 爱心' }
+                open_5:  { mode: 'cloud',  short: '五指', badge: '🖐️ 漫游星云', status: '星云已展开 · 轻移手掌拖动旋转' },
+                fist:    { mode: 'tree',   short: '握拳', badge: '✊ 握拳聚拢',   status: '握拳 · 聚拢圣诞树' },
+                count_1: { mode: 'tree',   short: '1指',  badge: '☝️ 1指 · 圣诞树',   status: '手势识别：☝️ 1指 · 圣诞树' },
+                count_2: { mode: 'cloud',  short: '2指',  badge: '✌️ 2指 · 星光云',   status: '手势识别：✌️ 2指 · 星光云' },
+                count_3: { mode: 'wreath', short: '3指',  badge: '🤟 3指 · 圣诞花环', status: '手势识别：🤟 3指 · 圣诞花环' },
+                count_4: { mode: 'heart',  short: '4指',  badge: '🖖 4指 · 爱心',     status: '手势识别：🖖 4指 · 爱心' }
             };
 
             const cfg = modeConfig[dominantKey];
             if (cfg && (now - dominantSince) >= MODE_HOLD_MS) {
                 confirmedGesture = dominantKey;
-                updateGestureUi(cfg.badge, cfg.status);
+                updateGestureUi(cfg.badge, cfg.status, true);
                 if (cfg.mode !== currentMode && (now - lastModeGestureAt) >= MODE_COOLDOWN_MS) {
                     setMode(cfg.mode);
                     lastModeGestureAt = now;
                 }
             } else if (!confirmedGesture) {
-                updateGestureUi('手部追踪中', '手部已入画 · 保持手势片刻即可切换');
+                const previewCfg = rawKey !== 'neutral' && (counts[rawKey] || 0) >= 2
+                    ? (rawKey === 'pinch' ? { short: '捏合' } : modeConfig[rawKey])
+                    : null;
+                if (previewCfg) {
+                    updateGestureUi(`识别中 · ${previewCfg.short}`, `保持「${previewCfg.short}」片刻即可触发`, false);
+                } else {
+                    updateGestureUi('手部追踪中', '手部已入画 · 试试伸指 / 张开 / 捏合', false);
+                }
             }
 
-            // Gated, EMA-smoothed hand orbit & depth zoom (only after 5-finger cloud is confirmed!)
+            // Gated, EMA-smoothed hand orbit & relative depth zoom (only after 5-finger cloud is confirmed!)
             const ctrl = rightHand || leftHand;
             if (ctrl && confirmedGesture === 'open_5' && rawKey === 'open_5' && currentMode === 'cloud') {
                 if (smoothCenterX === null) {
                     smoothCenterX = ctrl.center.x;
                     smoothCenterY = ctrl.center.y;
                     smoothPalm = ctrl.palm;
+                    anchorPalm = ctrl.palm;
+                    anchorCamZ = targetCamZ;
                 } else {
                     smoothCenterX = smoothCenterX * 0.68 + ctrl.center.x * 0.32;
                     smoothCenterY = smoothCenterY * 0.68 + ctrl.center.y * 0.32;
@@ -5150,7 +5375,6 @@
                     const dy = smoothCenterY - handLastY;
                     const moveDist = Math.hypot(dx, dy);
                     if (moveDist > 0.14) {
-                        // Reject sudden jump/swap by re-anchoring instead of snapping camera rotation
                         handLastX = smoothCenterX;
                         handLastY = smoothCenterY;
                     } else if (moveDist > 0.004) {
@@ -5165,10 +5389,15 @@
                 }
                 handOrbitActive = true;
 
-                const zFactor = THREE.MathUtils.clamp((smoothPalm - 0.12) / 0.24, 0, 1);
-                targetCamZ = IS_MOBILE
-                    ? THREE.MathUtils.lerp(56, 32, zFactor)
-                    : THREE.MathUtils.lerp(42, 24, zFactor);
+                if (anchorPalm && anchorCamZ !== null) {
+                    const zoomRatio = smoothPalm / Math.max(0.04, anchorPalm);
+                    if (Math.abs(zoomRatio - 1.0) > 0.06) {
+                        const minZ = IS_MOBILE ? 30 : 22;
+                        const maxZ = IS_MOBILE ? 64 : 48;
+                        const desiredZ = THREE.MathUtils.clamp(anchorCamZ / zoomRatio, minZ, maxZ);
+                        targetCamZ = targetCamZ * 0.80 + desiredZ * 0.20;
+                    }
+                }
             } else {
                 resetOrbitSmoothing();
             }
@@ -5420,6 +5649,7 @@
             document.getElementById('chk-ornaments').checked = settings.ornaments;
             document.getElementById('chk-photo-glow').checked = settings.photoGlow;
             document.getElementById('chk-chime').checked = settings.chime;
+            document.getElementById('chk-dual-hand').checked = Boolean(settings.dualHand);
 
             sharedUniforms.uTreeBright.value = settings.treeBright / 100;
             sharedUniforms.uCloudBright.value = settings.cloudBright / 100;
@@ -5490,6 +5720,14 @@
             bindCheck('chk-photo-glow', 'photoGlow');
             bindCheck('chk-chime', 'chime');
 
+            document.getElementById('chk-dual-hand').addEventListener('change', (e) => {
+                settings.dualHand = e.target.checked;
+                saveSettings();
+                if (mpHandsInstance) {
+                    try { mpHandsInstance.setOptions({ maxNumHands: settings.dualHand ? 2 : 1 }); } catch { /* ignore */ }
+                }
+            });
+
             document.getElementById('reset-settings-btn').addEventListener('click', () => {
                 Object.assign(settings, DEFAULT_SETTINGS);
                 syncSettingsUI();
@@ -5498,6 +5736,9 @@
                 applyVisibilityToggles();
                 updatePhotoMeta();
                 saveSettings();
+                if (mpHandsInstance) {
+                    try { mpHandsInstance.setOptions({ maxNumHands: settings.dualHand ? 2 : 1 }); } catch { /* ignore */ }
+                }
                 showToast('已恢复默认光效与场景设置');
             });
 
